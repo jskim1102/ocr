@@ -1,3 +1,6 @@
+# 프로젝트 이름을 고정한다 — 갈래 폴더(task-ocr-N)에서 빌드해도 이미지 · 컨테이너가 ocr-<서비스> 로 붙는다
+name: ocr
+
 services:
   backend:
     build:
