@@ -25,6 +25,7 @@ UNSUPPORTED = "png · jpeg · webp 이미지만 받습니다. 다른 이미지�
 LOADING = "모델을 준비하고 있습니다. 처음 한 번은 몇 분 걸립니다. 잠시 뒤 다시 붙여 넣으세요."
 LOAD_FAILED = "모델을 불러오지 못했습니다. 로그를 확인하고 서버를 다시 켜세요."
 INFERENCE_FAILED = "인식하지 못했습니다 (HTTP 500). 다시 붙여 넣으세요."
+LENGTH_REQUIRED = "요청에 Content-Length 가 없습니다. 이미지를 다시 붙여 넣으세요."
 MULTIPART_OVERHEAD = 64 * 1024
 
 
@@ -128,7 +129,7 @@ def validate_image(data: bytes, content_type: str):
 @app.post(
     "/api/ocr",
     response_model=OCRResult,
-    responses={status: {"model": Error} for status in (400, 413, 415, 500, 503)},
+    responses={status: {"model": Error} for status in (400, 411, 413, 415, 500, 503)},
     openapi_extra={"requestBody": {"required": True, "content": {"multipart/form-data": {
         "schema": {"type": "object", "required": ["image"],
                    "properties": {"image": {"type": "string", "format": "binary"}}},
@@ -145,8 +146,12 @@ async def ocr(request: Request):
     limit_mb = request.state.limit_mb
     limit = limit_mb * 1024**2
     too_large = f"이미지가 너무 큽니다. {limit_mb}MB 이하 이미지를 붙여 넣으세요."
+    if "content-length" not in request.headers:
+        # chunked 업로드는 Starlette 가 몸통을 임시 디스크에 다 받은 뒤에야 크기를 알 수 있다 — 읽기 전에 거절한다.
+        # 브라우저의 fetch + FormData 는 늘 Content-Length 를 붙인다.
+        raise HTTPException(411, LENGTH_REQUIRED)
     try:
-        content_length = int(request.headers.get("content-length", "0"))
+        content_length = int(request.headers["content-length"])
         if content_length < 0:
             raise ValueError
     except ValueError:

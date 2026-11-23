@@ -139,16 +139,15 @@ def test_declared_oversize_rejected_before_read(client):
     error(response, 413, TOO_LARGE)
 
 
-def test_limit_without_content_length(client):
+def test_no_content_length_rejected_before_read(client):
+    # chunked 업로드는 몸통을 읽기 전에 411 — 임시 디스크에 받지 않는다
+    def read_body():
+        raise AssertionError("Body without Content-Length was read")
+
     headers = {"Content-Type": "multipart/form-data; boundary=abc"}
-    chunks = iter([
-        b'--abc\r\nContent-Disposition: form-data; name="image"; filename="large.png"\r\n\r\n',
-        bytes(ONE_MIB + 1),
-        b"\r\n--abc--\r\n",
-    ])
-    response = client.post("/api/ocr", headers=headers, content=chunks)
+    response = client.post("/api/ocr", headers=headers, content=iter(read_body, b""))
     assert "content-length" not in response.request.headers
-    error(response, 413, TOO_LARGE)
+    error(response, 411, main.LENGTH_REQUIRED)
 
 
 @pytest.mark.parametrize("value", ["no", "0", "-1"])
