@@ -1,8 +1,9 @@
-.env
-*.pem
-keys/
-.git
-.venv/
-node_modules/
-__pycache__/
-.claude/
+**
+!backend/requirements.txt
+!backend/app/**/*.py
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/index.html
+!frontend/vite.config.js
+!frontend/src/**
+!frontend/nginx.conf

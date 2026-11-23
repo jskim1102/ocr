@@ -1,0 +1,21 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        PADDLE_PACKAGE: paddlepaddle
+    env_file: .env
+    ports:
+      - "${BACKEND_PORT}:8000"
+    volumes:
+      - "${PADDLE_PDX_CACHE_HOME}:${PADDLE_PDX_CACHE_HOME}"
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    depends_on:
+      - backend
+    ports:
+      - "${FRONTEND_PORT}:80"

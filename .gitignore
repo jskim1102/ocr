@@ -13,3 +13,5 @@ specs/
 DESIGN.md
 .source/
 .sources/
+backend/samples/
+backend/preview/

@@ -1,0 +1,12 @@
+services:
+  backend:
+    build:
+      args:
+        PADDLE_PACKAGE: paddlepaddle-gpu
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
