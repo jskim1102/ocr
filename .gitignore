@@ -1,0 +1,15 @@
+.env
+__pycache__/
+.pytest_cache/
+.venv/
+node_modules/
+dist/
+*.log
+.dev.pids
+.dev-logs/
+.claude/
+plan.md
+specs/
+DESIGN.md
+.source/
+.sources/
