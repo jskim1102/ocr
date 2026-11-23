@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
+import { NOT_IMAGE, recognize } from "./api.js";
 import { copyText } from "./copyText.js";
-import { sampleBlocks } from "./sampleBlocks.js";
 import "./app.css";
 
-function Stage({ src, width, height, blocks }) {
+function Stage({ phase, src, width, height, blocks = [] }) {
   const [feedback, setFeedback] = useState(null);
   const timer = useRef();
   const latestCopy = useRef(0);
@@ -25,7 +25,7 @@ function Stage({ src, width, height, blocks }) {
 
   return (
     <>
-      <div className="stage">
+      <div className="stage" aria-busy={phase === "loading"}>
         <img src={src} width={width} height={height} alt="붙여 넣은 이미지" />
         {blocks.map(({ text, box: [x1, y1, x2, y2] }, index) => (
           <button
@@ -52,47 +52,45 @@ function Stage({ src, width, height, blocks }) {
 }
 
 export default function App() {
-  const [view, setView] = useState({});
+  const [view, setView] = useState({ phase: "empty" });
 
   useEffect(() => {
     let currentUrl;
-    function releaseImage() {
+    let controller;
+    function clearPaste() {
+      controller?.abort();
       if (currentUrl) URL.revokeObjectURL(currentUrl);
       currentUrl = undefined;
     }
     async function paste(event) {
+      clearPaste();
       const item = Array.from(event.clipboardData?.items ?? []).find(
         (item) => item.kind === "file" && item.type.startsWith("image/"),
       );
-      releaseImage();
       const file = item?.getAsFile();
       if (!file) {
-        setView({ error: "붙여 넣은 것이 이미지가 아닙니다. 이미지를 복사한 뒤 다시 붙여 넣으세요." });
+        setView({ phase: "error", error: NOT_IMAGE });
         return;
       }
       event.preventDefault();
-      setView({});
       const src = URL.createObjectURL(file);
       currentUrl = src;
-      const image = new Image();
-      image.src = src;
+      controller = new AbortController();
+      const { signal } = controller;
+      setView({ phase: "loading", src });
       try {
-        await image.decode();
-      } catch {
-        if (currentUrl === src) {
-          releaseImage();
-          setView({ error: "이미지를 읽을 수 없습니다. 다른 이미지를 붙여 넣으세요." });
-        }
-        return;
+        const { width, height, blocks } = await recognize(file, signal);
+        if (!signal.aborted) setView({ phase: "result", src, width, height, blocks });
+      } catch (error) {
+        if (signal.aborted) return;
+        clearPaste();
+        setView({ phase: "error", error: error.message });
       }
-      if (currentUrl !== src) return;
-      const { naturalWidth: width, naturalHeight: height } = image;
-      setView({ src, width, height, blocks: sampleBlocks(width, height) });
     }
     window.addEventListener("paste", paste);
     return () => {
       window.removeEventListener("paste", paste);
-      releaseImage();
+      clearPaste();
     };
   }, []);
 
@@ -102,7 +100,10 @@ export default function App() {
       <header>
         <h1>OCR</h1>
         <p className="status" role="status">
-          {view.src && `덩어리 ${view.blocks.length}개 · 누르면 그 글만 복사됩니다`}
+          {view.phase === "loading" && <><progress aria-label="인식 중" />인식 중…</>}
+          {view.phase === "result" && (view.blocks.length
+            ? `덩어리 ${view.blocks.length}개 · 누르면 그 글만 복사됩니다`
+            : "글자를 찾지 못했습니다")}
         </p>
       </header>
       <main id="main">
