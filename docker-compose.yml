@@ -9,10 +9,22 @@ services:
       args:
         PADDLE_PACKAGE: paddlepaddle
     env_file: .env
+    environment:
+      PADDLE_PDX_CACHE_HOME: /var/cache/paddleocr
     ports:
       - "${BACKEND_PORT}:8000"
     volumes:
-      - "${PADDLE_PDX_CACHE_HOME}:${PADDLE_PDX_CACHE_HOME}"
+      - "${PADDLE_PDX_CACHE_HOME}:/var/cache/paddleocr"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json, sys, urllib.request; sys.exit(json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2))['model_ready'] is not True)"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30m
 
   frontend:
     build:
@@ -22,3 +34,10 @@ services:
       - backend
     ports:
       - "${FRONTEND_PORT}:80"
+    healthcheck:
+      # nginx 가 화면 파일을 내주는지 — setup 의 `up --wait` 가 프론트까지 켜졌는지 본다 (배포 약속 6번)
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
