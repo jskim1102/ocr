@@ -20,7 +20,7 @@ services:
         - CMD
         - python
         - -c
-        - "import json, sys, urllib.request; sys.exit(json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2))['model_ready'] is not True)"
+        - "import json, sys, urllib.request; sys.exit(json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2))['model_downloaded'] is not True)"
       interval: 5s
       timeout: 3s
       retries: 12

@@ -10,6 +10,8 @@ from PIL import Image, ImageOps
 from .config import configure_models, selected_device
 from .plaintext import dollar_delimiters, plain_text
 
+PIPELINE_NAME = "PaddleOCR-VL-1.6"
+
 
 def open_image(data: bytes) -> Image.Image:
     with Image.open(BytesIO(data)) as source:
@@ -48,23 +50,37 @@ def _truncate_preserving_dollars(content, *args, **kwargs):
     return dollar_delimiters(truncate_repetitive_content(content, *args, **kwargs))
 
 
-def load() -> Engine:
-    cache_home = configure_models()
-    device = selected_device()
-    from paddleocr import PaddleOCRVL
-    from paddlex.inference.pipelines.paddleocr_vl import pipeline as vl
+def _official_models(cache_home):
     from paddlex.inference.utils.official_models import official_models
     from paddlex.utils.cache import CACHE_DIR
 
     if Path(CACHE_DIR).resolve() != cache_home:
         raise RuntimeError("Set PADDLE_PDX_CACHE_HOME before importing PaddleOCR")
-
-    # PaddleX 3.7.2 deletes every dollar sign in a block that contains bracketed math.
-    vl.truncate_repetitive_content = _truncate_preserving_dollars
     # PaddleX otherwise retries other providers when Hugging Face fails.
     official_models.hoster_candidates = [
         host for host in official_models.hoster_candidates if host.alias == "huggingface"
     ]
+    return official_models
+
+
+def download():
+    models = _official_models(configure_models())
+    from paddlex.inference import load_pipeline_config
+
+    modules = load_pipeline_config(PIPELINE_NAME)["SubModules"]
+    for name in ("LayoutDetection", "VLRecognition"):
+        models.get_model_path(modules[name]["model_name"])
+
+
+def load() -> Engine:
+    cache_home = configure_models()
+    device = selected_device()
+    _official_models(cache_home)
+    from paddleocr import PaddleOCRVL
+    from paddlex.inference.pipelines.paddleocr_vl import pipeline as vl
+
+    # PaddleX 3.7.2 deletes every dollar sign in a block that contains bracketed math.
+    vl.truncate_repetitive_content = _truncate_preserving_dollars
     capability = nullcontext()
     if device == "cpu":
         # shortcut: remove this when PaddleX SigLIP skips CUDA probes on CPU.
@@ -75,6 +91,7 @@ def load() -> Engine:
         capability = patch.object(_siglip, "get_gpu_compute_capability", lambda: None)
     with capability:
         pipeline = PaddleOCRVL(
+            paddlex_config=PIPELINE_NAME,
             device=device,
             use_doc_orientation_classify=False,
             use_doc_unwarping=False,

@@ -38,6 +38,7 @@ cd ocr
 | `PADDLE_PDX_CACHE_HOME` | 자동 | 모델 저장 폴더 (비우면 저장소 안 `models/`) |
 | `OCR_DEVICE` | 자동&nbsp;(기본값) | 추론 장치 `auto`(기본) · `cpu` · `gpu` |
 | `OCR_MAX_IMAGE_MB` | 자동&nbsp;(기본값) | 이미지 한 장의 최대 크기 (MiB, 기본 10) |
+| `OCR_IDLE_UNLOAD_SECONDS` | 600 | 마지막 OCR 처리가 끝난 뒤 모델을 내리기까지 기다리는 시간 (초, 양의 정수) |
 | `COMPOSE_PATH_SEPARATOR` | 자동 | Compose 파일 경로 구분자 (GPU 구성일 때만 기록) |
 | `COMPOSE_FILE` | 자동 | Compose 파일 목록 (GPU 구성일 때만 기록) |
 
@@ -75,8 +76,9 @@ sudo ufw allow <FRONTEND_PORT>/tcp   # frontend (화면 + /api/)
 * **인증 없음**
   * `FRONTEND_PORT`와 `BACKEND_PORT` 중 어느 한쪽에라도 닿는 누구나 OCR 사용 가능.
   * 공개 배포 시 인증을 적용한 리버스 프록시 뒤에 배치하고 HTTPS도 앞단에서 처리.
-* 첫 실행 때 Hugging Face에서 모델 약 1.9GB를 내려받는 데 몇 분 소요.
-* 이후 실행부터는 `PADDLE_PDX_CACHE_HOME`에 저장한 모델 재사용.
+* 서비스 시작 시 GPU를 사용하지 않고 모델 파일을 준비. 캐시가 비어 있으면 Hugging Face에서 약 1.9GB를 받고, 기존 파일은 재사용. setup은 `/api/health`의 `model_downloaded`가 `true`가 될 때까지 대기.
+* 첫 OCR 요청에서 모델을 메모리에 올리고 그 이미지를 처리. 파일을 받는 중에 온 요청은 기다리며, 시작 시 받기에 실패하면 모델을 올리면서 다시 시도.
+* 기본 10분 동안 새 요청이 없으면 모델 프로세스를 종료해 메모리를 반환. 그다음 요청은 `PADDLE_PDX_CACHE_HOME`에서 모델을 다시 올리는 시간만큼 더 걸림.
 * CPU에서는 큰 이미지 한 장에 수 분 소요 (1602×1616 한 장 실측 기준 RTX 3090 약 4.8초 · GPU를 가린 CPU 추론 약 159초).
 * nginx의 `/api/` 업로드 본문 한도는 11 MiB (`client_max_body_size 11m`).
 * `OCR_MAX_IMAGE_MB`를 10보다 높일 때는 `frontend/nginx.conf`의 본문 한도도 올린 뒤 setup을 다시 실행해 frontend 이미지에 반영.

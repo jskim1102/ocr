@@ -123,7 +123,7 @@ Step '이미지 만들기'
 if ($LASTEXITCODE -ne 0) { Die 'OCR 이미지를 만들지 못했습니다.' }
 
 Step '서비스 시작'
-Ok '처음 한 번은 모델 약 1.9GB를 받느라 몇 분 걸립니다.'
+Ok '서비스 시작 때 GPU를 쓰지 않고 모델 파일을 준비합니다(빈 캐시는 약 1.9GB 다운로드). 첫 OCR 요청에서 모델을 메모리에 올립니다.'
 & docker compose up -d --no-build --pull never --wait --wait-timeout 1800
 if ($LASTEXITCODE -ne 0) {
   & docker compose ps

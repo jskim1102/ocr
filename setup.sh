@@ -96,7 +96,7 @@ step "이미지 만들기"
 docker compose build || die "OCR 이미지를 만들지 못했습니다."
 
 step "서비스 시작"
-ok "처음 한 번은 모델 약 1.9GB를 받느라 몇 분 걸립니다."
+ok "서비스 시작 때 GPU를 쓰지 않고 모델 파일을 준비합니다(빈 캐시는 약 1.9GB 다운로드). 첫 OCR 요청에서 모델을 메모리에 올립니다."
 if ! docker compose up -d --no-build --pull never --wait --wait-timeout 1800; then
   docker compose ps
   die "서비스 시작에 실패했습니다. docker compose logs backend로 확인하세요."

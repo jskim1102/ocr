@@ -1,13 +1,15 @@
 import os
 import struct
+import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from io import BytesIO
+from multiprocessing import active_children, get_context
+from multiprocessing.connection import wait
 from pathlib import Path
-from threading import Event, current_thread, get_ident
-from time import monotonic
-from types import SimpleNamespace
+from threading import TIMEOUT_MAX, Event
+from time import monotonic, sleep
 from unittest.mock import Mock
 
 import pytest
@@ -16,15 +18,15 @@ from PIL import Image
 from PIL.PngImagePlugin import PngImageFile, putchunk
 from starlette import formparsers
 
+import fake_model
 from app import main
 
 
-RESULT = {"width": 24, "height": 16, "blocks": [{"text": "hello", "box": [1, 2, 10, 12]}]}
 BAD_IMAGE = "이미지를 읽을 수 없습니다. 다른 이미지를 붙여 넣으세요."
 BAD_FORMAT = "png · jpeg · webp 이미지만 받습니다. 다른 이미지를 붙여 넣으세요."
 ONE_MIB = 1024**2
 TOO_LARGE = "이미지가 너무 큽니다. 1MB 이하 이미지를 붙여 넣으세요."
-PREPARING = "모델을 준비하고 있습니다. 처음 한 번은 몇 분 걸립니다. 잠시 뒤 다시 붙여 넣으세요."
+LOAD_FAILED = "모델을 불러오지 못했습니다. 로그를 확인하고 다시 붙여 넣으세요."
 
 
 def picture(fmt="PNG", size=(24, 16), **options):
@@ -46,18 +48,50 @@ def error(response, code, detail):
 
 
 @contextmanager
-def ready_client(monkeypatch, engine):
-    monkeypatch.setattr(main, "load", lambda: engine)
+def fake_client(monkeypatch):
+    monkeypatch.setattr(main, "download", fake_model.download)
+    monkeypatch.setattr(main, "load", fake_model.load)
     with TestClient(main.app) as client:
-        assert client.app_state["model"].result(timeout=5) is engine
         yield client
 
 
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setenv("OCR_MAX_IMAGE_MB", "1")
-    with ready_client(monkeypatch, SimpleNamespace(device="cpu", recognize=lambda data: RESULT)) as client:
+    with fake_client(monkeypatch) as client:
         yield client
+
+
+def model_children(name="ocr-model"):
+    return [p for p in active_children() if p.name == name]
+
+
+def wait_until_started(gate):
+    deadline = monotonic() + 5
+    while not gate.with_suffix(".started").exists():
+        assert monotonic() < deadline, "Model did not reach the test gate"
+        sleep(0.01)
+
+
+def wait_for_download(client):
+    deadline = monotonic() + 5
+    while not client.get("/api/health").json()["model_downloaded"]:
+        assert monotonic() < deadline, "Model files were not ready"
+        sleep(0.01)
+
+
+def notify_on_submit(monkeypatch, client):
+    queued = Event()
+    worker = client.app_state["worker"]
+    submit = worker.submit
+
+    def tracked(data):
+        future = submit(data)
+        queued.set()
+        return future
+
+    monkeypatch.setattr(worker, "submit", tracked)
+    return queued
 
 
 @pytest.mark.parametrize(("fmt", "mime"), [
@@ -69,7 +103,7 @@ def test_supported_formats(client, fmt, mime):
         assert image.format == fmt
     response = post(client, data, mime)
     assert response.status_code == 200
-    assert response.json() == RESULT
+    assert response.json() == fake_model.RESULT
 
 
 @pytest.mark.parametrize(("data", "mime", "code"), [
@@ -151,133 +185,266 @@ def test_no_content_length_rejected_before_read(client):
 
 
 @pytest.mark.parametrize("value", ["no", "0", "-1"])
-def test_bad_limit(monkeypatch, value):
-    monkeypatch.setenv("OCR_MAX_IMAGE_MB", value)
-    with pytest.raises(ValueError, match="OCR_MAX_IMAGE_MB must be a positive integer"):
+@pytest.mark.parametrize("setting", ["OCR_MAX_IMAGE_MB", "OCR_IDLE_UNLOAD_SECONDS"])
+def test_bad_limit(monkeypatch, setting, value):
+    monkeypatch.setenv(setting, value)
+    with pytest.raises(ValueError, match=f"{setting} must be a positive integer"):
         with TestClient(main.app):
             pass
 
 
-def test_model_lifecycle_and_health(monkeypatch):
-    monkeypatch.setenv("OCR_DEVICE", "cpu")
-    cold = {"ok": True, "device": "cpu", "model_ready": False}
-    assert TestClient(main.app).get("/api/health").json() == cold
-    release = Event()
-    threads = []
-
-    def recognize(data):
-        threads.append(get_ident())
-        return RESULT
-
-    def load():
-        threads.append(get_ident())
-        assert release.wait(10)
-        return SimpleNamespace(device="gpu", recognize=recognize)
-
-    monkeypatch.setattr(main, "load", load)
-    with TestClient(main.app) as client:
-        try:
-            assert client.get("/api/health").json() == cold
-            error(post(client, picture()), 503, PREPARING)
-        finally:
-            release.set()
-        client.app_state["model"].result(timeout=5)
-        assert client.get("/api/health").json() == {"ok": True, "device": "gpu", "model_ready": True}
+def test_idle_setting_above_platform_timeout(monkeypatch):
+    monkeypatch.setenv("OCR_IDLE_UNLOAD_SECONDS", str(int(TIMEOUT_MAX) + 1))
+    with fake_client(monkeypatch) as client:
         assert post(client, picture()).status_code == 200
-    assert len(threads) == 2 and threads[0] == threads[1]
+        worker = client.app_state["worker"]
+        assert worker.submit(picture()).result(timeout=5) == fake_model.RESULT
+
+
+@pytest.fixture
+def download_gate(monkeypatch, tmp_path):
+    gate = tmp_path / "release"
+    monkeypatch.setenv("FAKE_OCR_GATE", str(gate))
+    monkeypatch.setenv("FAKE_OCR_DOWNLOAD", "wait")
+    return gate
+
+
+def test_download_lifecycle_and_health(monkeypatch, download_gate):
+    monkeypatch.setenv("OCR_DEVICE", "cpu")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    with fake_client(monkeypatch) as client:
+        wait_until_started(download_gate)
+        child, = model_children("ocr-download")
+        assert child.is_alive() and not model_children()
+        cold = {"ok": True, "device": "cpu", "model_ready": False, "model_downloaded": False}
+        assert client.get("/api/health").json() == cold
+        download_gate.touch()
+        wait_for_download(client)
+        assert client.get("/api/health").json() == {**cold, "model_downloaded": True}
+        assert not child.is_alive() and not model_children()
+        assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
+
+
+def test_ocr_waits_for_download(monkeypatch, download_gate):
+    with fake_client(monkeypatch) as client, ThreadPoolExecutor(max_workers=1) as caller:
+        wait_until_started(download_gate)
+        queued = notify_on_submit(monkeypatch, client)
+        request = caller.submit(post, client, picture())
+        try:
+            assert queued.wait(5)
+            with pytest.raises(TimeoutError):
+                request.result(timeout=0.1)
+            assert not model_children()
+        finally:
+            download_gate.touch()
+        response = request.result(timeout=5)
+        assert response.status_code == 200 and response.json() == fake_model.RESULT
+        assert client.get("/api/health").json()["model_downloaded"]
+
+
+def test_download_failure_allows_ocr(monkeypatch, caplog):
+    monkeypatch.setenv("FAKE_OCR_DOWNLOAD", "fail")
+    with fake_client(monkeypatch) as client:
+        response = post(client, picture())
+        assert response.status_code == 200 and response.json() == fake_model.RESULT
+        assert client.get("/api/health").json() == {
+            "ok": True, "device": "cpu", "model_ready": True, "model_downloaded": False,
+        }
+    assert f"RuntimeError: {fake_model.DOWNLOAD_ERROR}" in caplog.text
+
+
+def test_shutdown_during_download(monkeypatch, download_gate):
+    with fake_client(monkeypatch) as client:
+        wait_until_started(download_gate)
+        child, = model_children("ocr-download")
+        assert not client.get("/api/health").json()["model_downloaded"]
+        before_close = monotonic()
+    assert monotonic() - before_close < 1
+    assert not child.is_alive()
+
+
+def test_model_lifecycle_and_health(monkeypatch, tmp_path):
+    monkeypatch.setenv("OCR_DEVICE", "cpu")
+    monkeypatch.setenv("FAKE_OCR_DEVICE", "gpu")
+    monkeypatch.setenv("FAKE_OCR_LOAD", "wait")
+    gate = tmp_path / "release"
+    monkeypatch.setenv("FAKE_OCR_GATE", str(gate))
+    cold = {"ok": True, "device": "cpu", "model_ready": False, "model_downloaded": True}
+    assert TestClient(main.app).get("/api/health").json() == {**cold, "model_downloaded": False}
+    with fake_client(monkeypatch) as client, ThreadPoolExecutor(max_workers=1) as caller:
+        wait_for_download(client)
+        assert client.get("/api/health").json() == cold
+        error(post(client, b"bad"), 400, BAD_IMAGE)
+        assert not model_children()
+        first = caller.submit(post, client, picture())
+        try:
+            wait_until_started(gate)
+            child, = model_children()
+            assert child.pid != os.getpid()
+            assert client.get("/api/health").json() == cold
+            assert not first.done()
+        finally:
+            gate.touch()
+        assert first.result(timeout=5).json() == fake_model.RESULT
+        assert client.get("/api/health").json() == {**cold, "device": "gpu", "model_ready": True}
+        assert post(client, picture()).status_code == 200
+        assert model_children() == [child]
+    assert not child.is_alive()
 
 
 def test_load_failure(monkeypatch, caplog):
-    def fail():
-        raise RuntimeError("model unavailable")
-
-    monkeypatch.setattr(main, "load", fail)
     monkeypatch.setenv("OCR_DEVICE", "cpu")
-    with TestClient(main.app) as client:
-        assert client.app_state["model"].result(timeout=5) is None
-        assert client.get("/api/health").json() == {"ok": True, "device": "cpu", "model_ready": False}
-        error(post(client, picture()), 503, "모델을 불러오지 못했습니다. 로그를 확인하고 서버를 다시 켜세요.")
-    assert "model unavailable" in caplog.text
+    monkeypatch.setenv("FAKE_OCR_LOAD", "fail")
+    with fake_client(monkeypatch) as client:
+        error(post(client, picture()), 503, LOAD_FAILED)
+        assert client.get("/api/health").json() == {
+            "ok": True, "device": "cpu", "model_ready": False, "model_downloaded": True,
+        }
+        assert not model_children()
+        monkeypatch.delenv("FAKE_OCR_LOAD")
+        assert post(client, picture()).json() == fake_model.RESULT
+    assert f"RuntimeError: {fake_model.LOAD_ERROR}" in caplog.text
+    assert "in load" in caplog.text
 
 
-def test_shutdown_during_load(monkeypatch):
-    started, release = Event(), Event()
-
-    def load():
-        started.set()
-        assert release.wait(5)
-        return current_thread()
-
-    monkeypatch.setattr(main, "load", load)
-    try:
-        with TestClient(main.app) as client:
-            model = client.app_state["model"]
-            assert started.wait(2)
+def test_shutdown_during_load(monkeypatch, tmp_path):
+    gate = tmp_path / "release"
+    monkeypatch.setenv("FAKE_OCR_GATE", str(gate))
+    monkeypatch.setenv("FAKE_OCR_LOAD", "wait")
+    with ThreadPoolExecutor(max_workers=1) as caller:
+        with fake_client(monkeypatch) as client:
+            first = caller.submit(post, client, picture())
+            wait_until_started(gate)
+            child, = model_children()
             before_close = monotonic()
         assert monotonic() - before_close < 1
-        assert not model.done()
-    finally:
-        release.set()
-    thread = model.result(timeout=2)
-    assert thread.daemon
-    thread.join(timeout=2)
-    assert not thread.is_alive()
+        assert not child.is_alive()
+        error(first.result(timeout=2), 503, LOAD_FAILED)
 
 
-def test_inference_failure_then_success(monkeypatch, caplog):
-    calls = 0
-    sensitive_text = "private OCR text"
-
-    def recognize(data):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise RuntimeError(sensitive_text)
-        return RESULT
-
-    with ready_client(monkeypatch, SimpleNamespace(device="cpu", recognize=recognize)) as client:
-        error(post(client, picture()), 500, "인식하지 못했습니다 (HTTP 500). 다시 붙여 넣으세요.")
-        assert post(client, picture()).status_code == 200
-    assert "RuntimeError" in caplog.text and sensitive_text not in caplog.text
+def test_inference_failure_then_success(client, caplog):
+    error(post(client, picture() + b"error"), 500, "인식하지 못했습니다 (HTTP 500). 다시 붙여 넣으세요.")
+    child, = model_children()
+    assert post(client, picture()).json() == fake_model.RESULT
+    assert model_children() == [child]
+    assert "ValueError" in caplog.text and "in recognize" in caplog.text
+    assert fake_model.PRIVATE_TEXT not in caplog.text
 
 
-def test_requests_queue_without_blocking_health_or_validation(monkeypatch):
-    first_started, second_queued, release = Event(), Event(), Event()
-    threads = []
+def test_idle_unload_and_reload(monkeypatch):
+    monkeypatch.setenv("OCR_IDLE_UNLOAD_SECONDS", "1")
+    monkeypatch.setenv("OCR_DEVICE", "cpu")
+    with fake_client(monkeypatch) as client:
+        assert post(client, picture()).json() == fake_model.RESULT
+        first, = model_children()
+        sleep(0.3)
+        last_request = monotonic()
+        assert post(client, picture()).json() == fake_model.RESULT
+        assert model_children() == [first]
+        deadline = last_request + 5
+        while first.is_alive() and monotonic() < deadline:
+            sleep(0.01)
+        assert not first.is_alive()
+        assert monotonic() - last_request >= 1
+        assert client.get("/api/health").json() == {
+            "ok": True, "device": "cpu", "model_ready": False, "model_downloaded": True,
+        }
+        assert post(client, picture()).json() == fake_model.RESULT
+        second, = model_children()
+        assert second.pid != first.pid
+    assert not second.is_alive()
+
+
+def test_child_crash_during_inference(client):
+    assert post(client, picture()).status_code == 200
+    first, = model_children()
+    error(post(client, picture() + b"crash"), 500, main.INFERENCE_FAILED)
+    assert not first.is_alive()
+    assert not client.get("/api/health").json()["model_ready"]
+    assert post(client, picture()).json() == fake_model.RESULT
+    second, = model_children()
+    assert second.pid != first.pid
+
+
+def test_dead_idle_child_reloads(client):
+    assert post(client, picture()).status_code == 200
+    child, = model_children()
+    child.kill()
+    child.join(timeout=5)
+    assert not client.get("/api/health").json()["model_ready"]
+    assert post(client, picture()).json() == fake_model.RESULT
+    replacement, = model_children()
+    assert replacement.pid != child.pid
+
+
+def _parent_running_inference(report):
+    from multiprocessing.reduction import send_handle
+
+    with report:
+        worker = main.ModelWorker(fake_model.load, idle_seconds=600)
+        try:
+            worker.submit(b"warmup").result(timeout=5)
+            child, = model_children()
+            report.send(child.pid)
+            send_handle(report, child.sentinel, os.getppid())
+            worker.submit(b"wait").result(timeout=15)
+        finally:
+            worker.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux parent-death signal")
+def test_inference_child_exits_on_parent_death(monkeypatch, tmp_path):
+    from multiprocessing.reduction import recv_handle
+
+    gate = tmp_path / "release"
+    monkeypatch.setenv("FAKE_OCR_GATE", str(gate))
+    ctx = get_context("spawn")
+    reader, writer = ctx.Pipe()
+    with reader, writer:
+        parent = ctx.Process(target=_parent_running_inference, args=(writer,))
+        parent.start()
+        writer.close()
+        try:
+            wait_until_started(gate)
+            child_pid = reader.recv()
+            with os.fdopen(recv_handle(reader), "rb") as exited:
+                assert not wait([exited], timeout=0)
+                parent.kill()
+                assert wait([exited], timeout=1), f"OCR child {child_pid} survived its parent"
+        finally:
+            gate.touch()
+            if parent.is_alive():
+                parent.kill()
+            parent.join()
+
+
+def test_requests_queue_without_blocking_health_or_validation(monkeypatch, tmp_path):
+    gate = tmp_path / "release"
+    monkeypatch.setenv("FAKE_OCR_GATE", str(gate))
+    monkeypatch.setenv("OCR_IDLE_UNLOAD_SECONDS", "1")
     data = picture()
-
-    def recognize(data):
-        threads.append(get_ident())
-        first_started.set()
-        assert release.wait(10)
-        return RESULT
-
     monkeypatch.setenv("OCR_MAX_IMAGE_MB", "1")
-    with ready_client(monkeypatch, SimpleNamespace(device="cpu", recognize=recognize)) as client:
-        worker = client.app_state["worker"]
-        submit = worker.submit
+    with fake_client(monkeypatch) as client:
         with ThreadPoolExecutor(max_workers=2) as callers:
-            first = callers.submit(post, client, data)
+            first = callers.submit(post, client, data + b"wait")
             try:
-                assert first_started.wait(5)
+                wait_until_started(gate)
+                child, = model_children()
 
-                def submit_second(*args):
-                    future = submit(*args)
-                    second_queued.set()
-                    return future
-
-                monkeypatch.setattr(worker, "submit", submit_second)
+                second_queued = notify_on_submit(monkeypatch, client)
                 second = callers.submit(post, client, data)
                 assert second_queued.wait(5)
+                child.join(timeout=1.1)
+                assert child.is_alive()
                 assert client.get("/api/health").json()["model_ready"]
                 error(post(client, b"x"), 400, BAD_IMAGE)
                 error(post(client, picture("GIF")), 415, BAD_FORMAT)
                 error(post(client, bytes(ONE_MIB + 1)), 413, TOO_LARGE)
-                assert len(threads) == 1
+                assert not first.done() and not second.done()
             finally:
-                release.set()
+                gate.touch()
             assert [f.result(timeout=5).status_code for f in (first, second)] == [200, 200]
-    assert len(threads) == 2 and threads[0] == threads[1]
+            assert model_children() == [child]
 
 
 def test_large_upload_leaves_no_files(monkeypatch, tmp_path):
@@ -302,7 +469,7 @@ def test_large_upload_leaves_no_files(monkeypatch, tmp_path):
             files.update(Path(path) / name for name in names)
         return files
 
-    with ready_client(monkeypatch, SimpleNamespace(device="cpu", recognize=lambda data: RESULT)) as client:
+    with fake_client(monkeypatch) as client:
         before = backend_files()
         assert post(client, data).status_code == 200
         assert backend_files() == before
@@ -311,10 +478,11 @@ def test_large_upload_leaves_no_files(monkeypatch, tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_real_model(engine, fixtures, monkeypatch):
+def test_real_model(fixtures):
     path = fixtures / "mixed.png"
-    with ready_client(monkeypatch, engine) as client:
+    with TestClient(main.app) as client:
         response = post(client, path.read_bytes())
+        assert client.get("/api/health").json()["model_downloaded"]
     assert response.status_code == 200
     result = response.json()
     with Image.open(path) as image:
