@@ -14,8 +14,8 @@
 # bash -c 문자열 — env 치환(DB/MTX 호스트 등 §5.5 미러링)은 커맨드 안에서.
 project_services() {
   SERVICES=(
-    "backend|backend|source .venv/bin/activate && exec uvicorn app.main:app --host 0.0.0.0 --port ${BACKEND_PORT} --reload"
-    "frontend|frontend|exec npm run dev -- --host 0.0.0.0 --port ${FRONTEND_PORT}"
+    "backend|backend|source .venv/bin/activate && exec uvicorn app.main:app --host ${DEV_BIND_ADDRESS} --port ${BACKEND_PORT} --reload"
+    "frontend|frontend|exec npm run dev -- --host ${DEV_BIND_ADDRESS} --port ${FRONTEND_PORT} --strictPort"
   )
   # up 에서 port-free 를 확인할 포트 (기본: backend+frontend)
   PORTS=("${BACKEND_PORT}" "${FRONTEND_PORT}")
@@ -47,12 +47,41 @@ LOGDIR=.dev-logs
 port_in_use() { python3 -c "
 import socket,sys
 s=socket.socket(); s.settimeout(0.1)
-sys.exit(0 if s.connect_ex(('127.0.0.1',int('$1')))==0 else 1)"; }
+sys.exit(0 if s.connect_ex(('127.0.0.1',int(sys.argv[1])))==0 else 1)" "$1"; }
 
 wait_port_free() {
   for _ in $(seq 1 50); do port_in_use "$1" || return 0; sleep 0.1; done
   echo "warn: port $1 이 비워지지 않음" >&2; return 1
 }
+
+# Shared host
+DEV_BIND_ADDRESS=0.0.0.0
+dev_hostname=$(hostname -s) || exit 1
+if [[ "$dev_hostname" == deepi-a6000 && "${1:-}" =~ ^(up|down)$ ]]; then
+  DEV_BIND_ADDRESS=127.0.0.1
+  CUDA_VISIBLE_DEVICES=$(python3 -IB - "$1" <<'PY'
+import os, sys
+from pathlib import Path
+sys.path.insert(0, str(Path.home() / "harness"))
+from engine import host, ports
+try:
+    if not host.is_shared() or Path(".dev.pids").is_symlink():
+        raise RuntimeError("호스트와 PID 파일을 확인하세요")
+    published, dev, _ = ports.checked_project_ports(Path.cwd(), os.environ)
+    if sys.argv[1] == "down":
+        if not dev:
+            raise RuntimeError("이 빌드가 실행한 dev 프로세스를 확인하지 못했습니다")
+    else:
+        if dev or published.intersection({os.getenv("BACKEND_PORT"), os.getenv("FRONTEND_PORT")}):
+            raise RuntimeError("이미 실행 중입니다")
+        print(host.gpu_env()["CUDA_VISIBLE_DEVICES"])
+except RuntimeError as exc:
+    sys.exit(str(exc))
+PY
+  ) || exit 1
+  export CUDA_VISIBLE_DEVICES
+fi
+# End shared host
 
 case "${1:-}" in
   up)

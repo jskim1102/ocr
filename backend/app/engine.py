@@ -1,3 +1,6 @@
+import os
+import platform
+import runpy
 from contextlib import nullcontext
 from dataclasses import dataclass
 from io import BytesIO
@@ -72,8 +75,14 @@ def download():
         models.get_model_path(modules[name]["model_name"])
 
 
-def load() -> Engine:
+def load(report=None) -> Engine:
     cache_home = configure_models()
+    # Select a free card in the inference process before CUDA is initialized.
+    if os.getenv("OCR_DEVICE") != "cpu" and (
+        platform.node().partition(".")[0] == "deepi-a6000" or os.getenv("HARNESS_PINNED_GPU")
+    ):
+        runpy.run_path("/home/kim/harness/engine/host.py")["wait_for_gpu"](report)
+        os.environ["OCR_DEVICE"] = "gpu"
     device = selected_device()
     _official_models(cache_home)
     from paddleocr import PaddleOCRVL

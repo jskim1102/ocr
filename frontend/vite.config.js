@@ -14,7 +14,7 @@ export default defineConfig(({ command, mode }) => {
   if (command === "serve") {
     const env = loadEnv(mode, config.envDir, "");
     config.server = {
-      host: true,
+      host: "127.0.0.1",
       port: readPort(env, "FRONTEND_PORT"),
       strictPort: true,
       proxy: { "/api": `http://127.0.0.1:${readPort(env, "BACKEND_PORT")}` },

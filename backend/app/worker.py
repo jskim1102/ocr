@@ -52,7 +52,7 @@ def _serve(connection, loader, parent_pid):
     with connection:
         try:
             _exit_with_parent(parent_pid)
-            engine = loader()
+            engine = loader(lambda status: connection.send((None, status)))
             device = engine.device
         except Exception as exc:
             connection.send(_failure(exc, include_message=True))
@@ -74,8 +74,11 @@ def _serve(connection, loader, parent_pid):
             del data, reply
 
 
-def _receive(connection):
+def _receive(connection, on_status=None):
     ok, value = connection.recv()
+    while ok is None and on_status is not None:
+        on_status(value)
+        ok, value = connection.recv()
     if not ok:
         detail, stack = value
         raise RuntimeError(f"{detail}\n{stack}")
@@ -92,6 +95,7 @@ class ModelWorker:
         self._process = None
         self._connection = None
         self._device = None
+        self.gpu_status = None
         self.model_downloaded = False
         self._dispatcher = Thread(target=self._run, args=(downloader,), name="ocr-dispatcher", daemon=True)
         self._dispatcher.start()
@@ -125,13 +129,17 @@ class ModelWorker:
                     parent.close()
                     raise
             self._process, self._connection = process, parent
-        return _receive(parent)
+        return _receive(parent, self._set_gpu_status)
+
+    def _set_gpu_status(self, status):
+        self.gpu_status = status
 
     def _stop_child(self):
         process = self._process
         if process is None:
             return
         self._device = None
+        self.gpu_status = None
         try:
             self._connection.send(None)
         except OSError:

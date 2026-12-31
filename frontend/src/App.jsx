@@ -53,6 +53,27 @@ function Stage({ phase, src, width, height, blocks = [] }) {
 
 export default function App() {
   const [view, setView] = useState({ phase: "empty" });
+  const [gpu, setGpu] = useState("");
+  useEffect(() => {
+    if (view.phase !== "loading" && view.phase !== "result") return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function refresh() {
+      try {
+        const response = await fetch("/api/health", { signal });
+        const state = response.ok ? await response.json() : {};
+        if (!signal.aborted) setGpu(state.gpu_status || "");
+      } catch {
+        if (!signal.aborted) setGpu("");
+      }
+    }
+    void refresh();
+    const timer = setInterval(refresh, view.phase === "loading" ? 1000 : 5000);
+    return () => {
+      controller.abort();
+      clearInterval(timer);
+    };
+  }, [view.phase]);
 
   useEffect(() => {
     let currentUrl;
@@ -100,7 +121,9 @@ export default function App() {
       <header>
         <h1>OCR</h1>
         <p className="status" role="status">
-          {view.phase === "loading" && <><progress aria-label="인식 중" />인식 중…</>}
+          {view.phase === "loading" && <><progress aria-label="인식 중" />
+            {gpu.includes("대기") ? gpu : (gpu ? gpu + " · " : "") + "인식 중…"}</>}
+          {view.phase === "result" && gpu && !gpu.includes("대기") && gpu + " · "}
           {view.phase === "result" && (view.blocks.length
             ? `덩어리 ${view.blocks.length}개 · 누르면 그 글만 복사됩니다`
             : "글자를 찾지 못했습니다")}

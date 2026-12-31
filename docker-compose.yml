@@ -11,8 +11,6 @@ services:
     env_file: .env
     environment:
       PADDLE_PDX_CACHE_HOME: /var/cache/paddleocr
-    ports:
-      - "${BACKEND_PORT}:8000"
     volumes:
       - "${PADDLE_PDX_CACHE_HOME}:/var/cache/paddleocr"
     healthcheck:
@@ -33,7 +31,7 @@ services:
     depends_on:
       - backend
     ports:
-      - "${FRONTEND_PORT}:80"
+      - "127.0.0.1:${FRONTEND_PORT}:80"
     healthcheck:
       # nginx 가 화면 파일을 내주는지 — setup 의 `up --wait` 가 프론트까지 켜졌는지 본다 (배포 약속 6번)
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]

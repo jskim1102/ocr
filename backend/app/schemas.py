@@ -19,6 +19,7 @@ class Health(BaseModel):
     device: Literal["cpu", "gpu"]
     model_ready: bool
     model_downloaded: bool
+    gpu_status: str | None = None
 
 
 class Error(BaseModel):

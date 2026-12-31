@@ -46,7 +46,9 @@ class FakeEngine:
         return RESULT
 
 
-def load():
+def load(report=None):
+    if report and os.getenv("FAKE_GPU_STATUS"):
+        report(os.environ["FAKE_GPU_STATUS"])
     assert multiprocessing.get_start_method() == "spawn"
     mode = os.environ.get("FAKE_OCR_LOAD")
     if mode == "wait":

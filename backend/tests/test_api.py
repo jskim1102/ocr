@@ -209,6 +209,14 @@ def download_gate(monkeypatch, tmp_path):
     return gate
 
 
+def test_worker_reports_gpu_to_health(monkeypatch):
+    monkeypatch.setenv("FAKE_GPU_STATUS", "GPU 1")
+    monkeypatch.setenv("FAKE_OCR_DEVICE", "gpu")
+    with fake_client(monkeypatch) as client:
+        assert post(client, picture()).status_code == 200
+        assert client.get("/api/health").json()["gpu_status"] == "GPU 1"
+
+
 def test_download_lifecycle_and_health(monkeypatch, download_gate):
     monkeypatch.setenv("OCR_DEVICE", "cpu")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")

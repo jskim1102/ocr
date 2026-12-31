@@ -2,6 +2,9 @@
 # OCR 설치 (리눅스·맥). 윈도우에서는 setup.cmd를 더블클릭한다.
 set -euo pipefail
 cd -- "$(dirname -- "$0")"
+if [[ $(hostname -s) == deepi-a6000 ]]; then
+  exec python3 -IB "$HOME/harness/engine/host.py" build-up
+fi
 
 step() { printf '\n▶ %s\n' "$1"; }
 ok()   { printf '  ✓ %s\n' "$1"; }

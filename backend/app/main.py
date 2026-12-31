@@ -1,5 +1,6 @@
 import asyncio
 import os
+import platform
 from contextlib import asynccontextmanager
 from io import BytesIO
 
@@ -47,18 +48,24 @@ async def lifespan(app):
 app = FastAPI(lifespan=lifespan)
 
 
-@app.get("/api/health", response_model=Health)
+@app.get("/api/health", response_model=Health, response_model_exclude_none=True)
 def health(request: Request):
     worker = getattr(request.state, "worker", None)
     device = worker.device if worker else None
     ready = device is not None
-    if not ready:
+    if not ready and os.getenv("OCR_DEVICE") != "cpu" and (
+        platform.node().partition(".")[0] == "deepi-a6000" or os.getenv("HARNESS_PINNED_GPU")
+    ):
+        # 상태 조회는 API 서버에서 CUDA를 초기화하지 않는다.
+        device = "gpu"
+    elif not ready:
         try:
             device = selected_device()
         except (ValueError, RuntimeError):
             device = "gpu" if os.environ.get("OCR_DEVICE") == "gpu" else "cpu"
     downloaded = worker.model_downloaded if worker else False
-    return Health(ok=True, device=device, model_ready=ready, model_downloaded=downloaded)
+    return Health(ok=True, device=device, model_ready=ready, model_downloaded=downloaded,
+                  gpu_status=worker.gpu_status if worker else None)
 
 
 def validate_image(data: bytes, content_type: str):
